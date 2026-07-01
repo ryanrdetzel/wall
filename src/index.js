@@ -21,7 +21,8 @@ const SYMBOL_SET = new Set(SYMBOLS);
 
 // Turnstile is optional + staged: with no secret set, verification is skipped so
 // the wall keeps working until the keys are wired. The widget renders only when
-// a site key is present.
+// a site key is present, and uses `interaction-only` so it stays invisible
+// unless a real challenge is needed.
 const TURNSTILE_SITE_KEY = process.env.TURNSTILE_SITE_KEY || "";
 const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET || "";
 
@@ -139,7 +140,7 @@ const CLIENT_JS = `
     var token='';
     if(CFG.turnstileOn){
       token = (window.turnstile && turnstile.getResponse) ? turnstile.getResponse() : '';
-      if(!token){ setStatus('Complete the verification check first, then click a square.'); return; }
+      if(!token){ setStatus('Verifying you are human, click your square again in a moment.'); return; }
     }
     var x=+cell.dataset.x, y=+cell.dataset.y;
     setStatus('Placing…');
@@ -152,7 +153,7 @@ const CLIENT_JS = `
           if(window.turnstile && turnstile.reset) turnstile.reset();
           if(res.reason==='taken'){ setStatus('That square was just taken — pick another.'); refresh(); }
           else if(res.reason==='daily_limit'){ placed=true; setStatus("You've already left your mark today."); }
-          else if(res.reason==='turnstile_failed'){ setStatus('Verification failed — complete the check and try again.'); }
+          else if(res.reason==='turnstile_failed'){ setStatus('Verification failed — give it a second and try again.'); }
           else { setStatus('Could not place that. Try again.'); }
         }
       })
@@ -193,8 +194,9 @@ function page(isPlaced) {
   const tsHead = TURNSTILE_SITE_KEY
     ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></scr` + `ipt>`
     : "";
+  // interaction-only: invisible unless Cloudflare actually needs a challenge.
   const tsWidget = TURNSTILE_SITE_KEY
-    ? `<div class="grp"><span class="lab">Verify</span><div class="cf-turnstile" data-sitekey="${esc(TURNSTILE_SITE_KEY)}" data-theme="dark"></div></div>`
+    ? `<div class="cf-turnstile" data-sitekey="${esc(TURNSTILE_SITE_KEY)}" data-theme="dark" data-appearance="interaction-only" data-size="flexible"></div>`
     : "";
   return `<!doctype html>
 <html lang="en">
@@ -231,7 +233,9 @@ ${tsHead}
   .swatch.on{border-color:var(--ink);}
   .symbtn{width:30px;height:30px;background:var(--card);border:1px solid var(--line);cursor:pointer;font-size:15px;line-height:1;display:grid;place-items:center;}
   .symbtn.on{border-color:var(--acc);}
-  #status{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:var(--acc);margin:2px 0 18px;min-height:16px;}
+  .cf-turnstile{margin:14px 0 0;}
+  .cf-turnstile:empty{margin:0;}
+  #status{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:var(--acc);margin:14px 0 18px;min-height:16px;}
   .gridwrap{overflow-x:auto;padding-bottom:8px;margin-bottom:24px;}
   #grid{display:grid;grid-template-columns:repeat(${COLS},22px);gap:2px;width:max-content;}
   .cell{width:22px;height:22px;background:var(--card);border:1px solid #1b1b1f;display:grid;place-items:center;font-size:13px;line-height:1;}
@@ -256,8 +260,8 @@ ${tsHead}
   <div class="bar">
     <div class="grp"><span class="lab">Color</span><div id="palette"></div></div>
     <div class="grp"><span class="lab">Symbol</span><div id="symbols"></div></div>
-    ${tsWidget}
   </div>
+  ${tsWidget}
   <div id="status"></div>
   <div class="count">${n} / ${cap} squares claimed · ${pct}% full${persistent ? "" : " · (ephemeral — volume not mounted)"}</div>
   <div class="gridwrap"><div id="grid">${cells}</div></div>
