@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "name": "wall",
+  "workload": "web",
+  "port": 3000,
+  "stack": "node-sqlite",
+  "domains": {
+    "prod": "wall-detzel.deploymill.app"
+  },
+  "mounts": [],
+  "rollback": false,
+  "health": {
+    "path": "/healthz",
+    "retries": 3,
+    "intervalMs": 3000,
+    "timeoutMs": 5000
+  },
+  "source": {
+    "provider": "github",
+    "connection": "ff6325ab-55c8-4346-a211-c453fe23c5ae"
+  }
+}
