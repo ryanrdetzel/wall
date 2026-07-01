@@ -1,93 +1,154 @@
-// The DeployMill Wall — a public collaborative message wall.
+// The DeployMill Wall — a collaborative color + symbol grid.
+// Each visitor picks a color and a symbol and claims ONE empty square. Squares
+// are immutable once claimed, and each IP may claim one square per UTC day.
 // Entrypoint (the Dockerfile runs `node src/index.js`). SQLite wiring is in
-// src/db.js; persistence comes from the `database: { provider: "sqlite" }` block
-// in .deploymill/project.json (reconcile provisions the volume + DATABASE_URL).
+// src/db.js; persistence comes from a mounted volume + DATABASE_URL=file:/data/wall.db.
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { db, persistent } from "./db.js";
 
-// Schema runs at boot. CREATE TABLE IF NOT EXISTS is idempotent, so it doubles
-// as a trivial migration.
+const COLS = 40;
+const ROWS = 28;
+const COLORS = ["#FF5C38", "#FFD23F", "#CDFF47", "#00E5D0", "#5B8CFF", "#B57BFF", "#FF5C8A", "#ECEBE5"];
+const SYMBOLS = ["●", "■", "▲", "◆", "★", "✦", "✚", "✕", "♥", "☺", "✿", "◐"];
+const COLOR_SET = new Set(COLORS);
+const SYMBOL_SET = new Set(SYMBOLS);
+
 db.exec(`
-  CREATE TABLE IF NOT EXISTS posts (
-    id         INTEGER PRIMARY KEY,
-    name       TEXT NOT NULL DEFAULT 'anon',
-    body       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+  CREATE TABLE IF NOT EXISTS cells (
+    x          INTEGER NOT NULL,
+    y          INTEGER NOT NULL,
+    color      TEXT NOT NULL,
+    symbol     TEXT NOT NULL,
+    name       TEXT,
+    ip         TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (x, y)
   );
 `);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_cells_ip_time ON cells(ip, created_at);`);
 
-const insertPost = db.prepare(
-  `INSERT INTO posts (name, body, created_at) VALUES (?, ?, ?);`
+const allCells = db.prepare(`SELECT x, y, color, symbol, name FROM cells;`);
+const insertCell = db.prepare(
+  `INSERT INTO cells (x, y, color, symbol, name, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?);`
 );
-const recentPosts = db.prepare(
-  `SELECT name, body, created_at FROM posts ORDER BY id DESC LIMIT 200;`
+const countByIpSince = db.prepare(
+  `SELECT COUNT(*) AS n FROM cells WHERE ip = ? AND created_at >= ?;`
 );
-const countPosts = db.prepare(`SELECT COUNT(*) AS n FROM posts;`);
+const countAll = db.prepare(`SELECT COUNT(*) AS n FROM cells;`);
 
-const app = new Hono();
-
-// --- helpers ---------------------------------------------------------------
 function esc(s) {
   return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-function ago(ts) {
-  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 60) return "just now";
-  const m = Math.floor(s / 60);
-  if (m < 60) return m + "m ago";
-  const h = Math.floor(m / 60);
-  if (h < 24) return h + "h ago";
-  return Math.floor(h / 24) + "d ago";
+// Midnight UTC today, in ms — the window for the "one square per IP per day" cap.
+function startOfUtcDay() {
+  const d = new Date();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
 
-// Best-effort per-IP cooldown to slow spam. In-memory, resets on restart —
-// enough to blunt a hammering loop without a real rate-limit dependency.
-const lastPost = new Map();
-const COOLDOWN_MS = 4000;
-function cooldownOk(ip) {
-  const now = Date.now();
-  const prev = lastPost.get(ip) || 0;
-  if (now - prev < COOLDOWN_MS) return false;
-  lastPost.set(ip, now);
-  return true;
+function clientIp(c) {
+  return (
+    c.req.header("x-forwarded-for")?.split(",")[0].trim() ||
+    c.req.header("x-real-ip") ||
+    "anon"
+  );
 }
 
-const NAME_MAX = 32;
-const BODY_MAX = 240;
+function placedToday(ip) {
+  return countByIpSince.get(ip, startOfUtcDay()).n > 0;
+}
 
-// --- page ------------------------------------------------------------------
-function page(notice) {
-  const rows = recentPosts.all();
-  const { n } = countPosts.get();
-  const cards = rows
-    .map(
-      (r) => `
-      <li class="note">
-        <p class="note-body">${esc(r.body)}</p>
-        <div class="note-meta"><span class="note-name">${esc(r.name)}</span><span class="note-time">${ago(r.created_at)}</span></div>
-      </li>`
-    )
-    .join("");
-  const empty = rows.length
-    ? ""
-    : `<li class="note note-empty"><p class="note-body">Nobody's left a mark yet. Be the first.</p></li>`;
-  const noticeHtml = notice
-    ? `<div class="notice">${esc(notice)}</div>`
-    : "";
+const CLIENT_JS = `
+(function(){
+  var CFG = window.WALL;
+  var grid = document.getElementById('grid');
+  var statusEl = document.getElementById('status');
+  var pal = document.getElementById('palette');
+  var syms = document.getElementById('symbols');
+  var nameEl = document.getElementById('wname');
+  var sel = { color: CFG.colors[0], symbol: CFG.symbols[0] };
+  var placed = CFG.placedToday;
+
+  function renderPicker(){
+    pal.innerHTML=''; syms.innerHTML='';
+    CFG.colors.forEach(function(col){
+      var b=document.createElement('button');
+      b.type='button'; b.className='swatch'+(col===sel.color?' on':'');
+      b.style.background=col; b.title=col;
+      b.onclick=function(){ sel.color=col; renderPicker(); };
+      pal.appendChild(b);
+    });
+    CFG.symbols.forEach(function(sy){
+      var b=document.createElement('button');
+      b.type='button'; b.className='symbtn'+(sy===sel.symbol?' on':'');
+      b.textContent=sy; b.style.color=sel.color;
+      b.onclick=function(){ sel.symbol=sy; renderPicker(); };
+      syms.appendChild(b);
+    });
+  }
+  renderPicker();
+
+  function setStatus(m){ statusEl.textContent=m; }
+  setStatus(placed ? "You've left your mark today. Come back tomorrow for another." : 'Pick a color and a symbol, then click an empty square.');
+
+  function fill(cell,c){ cell.classList.add('filled'); cell.style.color=c.color; cell.textContent=c.symbol; if(c.name) cell.title=c.name; }
+
+  grid.addEventListener('click', function(e){
+    var cell = e.target.closest('.cell');
+    if(!cell || cell.classList.contains('filled')) return;
+    if(placed){ setStatus("You've already left your mark today."); return; }
+    var x=+cell.dataset.x, y=+cell.dataset.y;
+    setStatus('Placing…');
+    fetch('/place',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({x:x,y:y,color:sel.color,symbol:sel.symbol,name:(nameEl.value||'').slice(0,24)})})
+      .then(function(r){return r.json();})
+      .then(function(res){
+        if(res.ok){ fill(cell,res.cell); placed=true; setStatus('Your mark is up. Come back tomorrow for another.'); }
+        else if(res.reason==='taken'){ setStatus('That square was just taken — pick another.'); refresh(); }
+        else if(res.reason==='daily_limit'){ placed=true; setStatus("You've already left your mark today."); }
+        else { setStatus('Could not place that. Try again.'); }
+      })
+      .catch(function(){ setStatus('Network hiccup. Try again.'); });
+  });
+
+  function refresh(){
+    fetch('/state').then(function(r){return r.json();}).then(function(s){
+      s.cells.forEach(function(c){
+        var cell=grid.querySelector('.cell[data-x="'+c.x+'"][data-y="'+c.y+'"]');
+        if(cell && !cell.classList.contains('filled')) fill(cell,c);
+      });
+    }).catch(function(){});
+  }
+  setInterval(refresh, 5000);
+})();
+`;
+
+function page(isPlaced) {
+  const rows = allCells.all();
+  const claimed = new Map(rows.map((r) => [r.x + "," + r.y, r]));
+  const { n } = countAll.get();
+  let cells = "";
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const c = claimed.get(x + "," + y);
+      if (c) {
+        cells += `<div class="cell filled" data-x="${x}" data-y="${y}" style="color:${esc(c.color)}" title="${esc(c.name || "anon")}">${esc(c.symbol)}</div>`;
+      } else {
+        cells += `<div class="cell" data-x="${x}" data-y="${y}"></div>`;
+      }
+    }
+  }
+  const cfg = JSON.stringify({ cols: COLS, rows: ROWS, colors: COLORS, symbols: SYMBOLS, placedToday: isPlaced });
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>The DeployMill Wall</title>
-<meta name="description" content="A public collaborative wall, built and deployed on DeployMill by an AI agent. Leave your mark." />
+<meta name="description" content="A collaborative grid, built and deployed on DeployMill by an AI agent. Pick a color and a symbol and claim your square." />
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800;900&family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
@@ -95,86 +156,104 @@ function page(notice) {
   :root{--acc:#FF5C38;--bg:#0B0B0D;--ink:#ECEBE5;--line:#26262C;--mut:#86868F;--card:#131316;}
   *{box-sizing:border-box;}
   body{margin:0;background:var(--bg);color:var(--ink);font-family:'IBM Plex Sans',sans-serif;-webkit-font-smoothing:antialiased;}
-  a{color:inherit;}
+  a{color:var(--acc);text-decoration:none;}
   ::selection{background:var(--acc);color:var(--bg);}
   .wrap{max-width:1080px;margin:0 auto;padding:0 24px;}
   header{border-bottom:1px solid var(--line);}
-  .top{display:flex;align-items:center;justify-content:space-between;height:60px;gap:16px;}
-  .brand{display:flex;align-items:center;gap:10px;font-family:'JetBrains Mono',monospace;font-size:12.5px;letter-spacing:0.06em;color:var(--mut);}
+  .top{display:flex;align-items:center;justify-content:space-between;height:60px;gap:16px;font-family:'JetBrains Mono',monospace;font-size:12.5px;letter-spacing:0.06em;color:var(--mut);}
+  .brand{display:flex;align-items:center;gap:10px;}
   .brand b{width:14px;height:14px;background:var(--acc);display:inline-block;}
-  .brand a{color:var(--acc);text-decoration:none;}
-  .hero{padding:clamp(36px,6vw,72px) 0 28px;}
+  .hero{padding:clamp(32px,5vw,56px) 0 20px;}
   .eyebrow{font-family:'JetBrains Mono',monospace;font-size:11.5px;letter-spacing:0.16em;text-transform:uppercase;color:var(--mut);}
-  h1{font-family:'Big Shoulders Display',sans-serif;font-weight:900;font-size:clamp(48px,10vw,120px);line-height:0.86;letter-spacing:0.01em;text-transform:uppercase;margin:10px 0 0;}
+  h1{font-family:'Big Shoulders Display',sans-serif;font-weight:900;font-size:clamp(44px,9vw,104px);line-height:0.86;letter-spacing:0.01em;text-transform:uppercase;margin:8px 0 0;}
   h1 span{color:var(--acc);}
-  .sub{font-size:17px;line-height:1.5;color:#B4B4BC;max-width:560px;margin:18px 0 0;}
-  form{margin:28px 0 0;display:grid;grid-template-columns:220px 1fr auto;gap:12px;align-items:start;}
-  @media(max-width:680px){form{grid-template-columns:1fr;}}
-  input,textarea{font-family:'IBM Plex Sans',sans-serif;font-size:15px;color:var(--ink);background:var(--card);border:1px solid var(--line);padding:14px 15px;width:100%;}
-  input:focus,textarea:focus{outline:none;border-color:var(--acc);}
-  textarea{resize:vertical;min-height:52px;}
-  .hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;}
-  button{font-family:'JetBrains Mono',monospace;font-weight:700;font-size:13px;text-transform:uppercase;letter-spacing:0.04em;color:var(--bg);background:var(--acc);border:0;padding:14px 22px;cursor:pointer;white-space:nowrap;transition:filter .15s;}
-  button:hover{filter:brightness(1.12);}
-  .notice{margin:16px 0 0;font-family:'JetBrains Mono',monospace;font-size:12.5px;color:var(--acc);}
-  .count{margin:40px 0 16px;font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:var(--mut);border-top:1px solid var(--line);padding-top:24px;}
-  .grid{list-style:none;margin:0 0 64px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;}
-  .note{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--acc);padding:18px 18px 14px;display:flex;flex-direction:column;gap:12px;}
-  .note-empty{border-left-color:var(--line);color:var(--mut);}
-  .note-body{margin:0;font-size:15px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}
-  .note-meta{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-family:'JetBrains Mono',monospace;font-size:11.5px;}
-  .note-name{color:var(--acc);}
-  .note-time{color:var(--mut);}
+  .sub{font-size:16px;line-height:1.5;color:#B4B4BC;max-width:560px;margin:16px 0 0;}
+  .bar{display:flex;flex-wrap:wrap;align-items:center;gap:18px 26px;margin:26px 0 6px;padding:16px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);}
+  .grp{display:flex;align-items:center;gap:10px;}
+  .grp .lab{font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:0.1em;text-transform:uppercase;color:var(--mut);}
+  #palette,#symbols{display:flex;flex-wrap:wrap;gap:6px;}
+  .swatch{width:26px;height:26px;border:2px solid transparent;cursor:pointer;padding:0;}
+  .swatch.on{border-color:var(--ink);}
+  .symbtn{width:30px;height:30px;background:var(--card);border:1px solid var(--line);cursor:pointer;font-size:15px;line-height:1;display:grid;place-items:center;}
+  .symbtn.on{border-color:var(--acc);}
+  #wname{font-family:'IBM Plex Sans',sans-serif;font-size:14px;color:var(--ink);background:var(--card);border:1px solid var(--line);padding:8px 11px;width:150px;}
+  #wname:focus{outline:none;border-color:var(--acc);}
+  #status{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:var(--acc);margin:2px 0 18px;min-height:16px;}
+  .gridwrap{overflow-x:auto;padding-bottom:8px;margin-bottom:24px;}
+  #grid{display:grid;grid-template-columns:repeat(${COLS},22px);gap:2px;width:max-content;}
+  .cell{width:22px;height:22px;background:var(--card);border:1px solid #1b1b1f;display:grid;place-items:center;font-size:13px;line-height:1;}
+  .cell:not(.filled){cursor:pointer;}
+  .cell:not(.filled):hover{outline:1px solid var(--acc);outline-offset:-1px;}
+  .cell.filled{cursor:default;}
+  .count{font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:0.1em;text-transform:uppercase;color:var(--mut);margin-bottom:12px;}
   footer{border-top:1px solid var(--line);padding:24px 0;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--mut);}
-  footer a{color:var(--acc);text-decoration:none;}
 </style>
 </head>
 <body>
 <header><div class="wrap top">
   <span class="brand"><b></b> THE WALL</span>
-  <span class="brand">built on <a href="https://deploymill.com">DeployMill</a></span>
+  <span>built on <a href="https://deploymill.com">DeployMill</a></span>
 </div></header>
 <main class="wrap">
   <section class="hero">
     <div class="eyebrow">A live demo · deployed by an agent</div>
     <h1>Leave your <span>mark.</span></h1>
-    <p class="sub">This whole page was built and shipped on DeployMill by an AI agent, database and all. Post something and watch it stick, it's saved to a real database on a real volume.</p>
-    <form method="post" action="/post">
-      <input name="name" maxlength="${NAME_MAX}" placeholder="your name (optional)" autocomplete="off" />
-      <textarea name="body" maxlength="${BODY_MAX}" placeholder="say something…" required></textarea>
-      <input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" />
-      <button type="submit">Post ▸</button>
-    </form>
-    ${noticeHtml}
+    <p class="sub">Pick a color and a symbol, then claim one square on the grid. It's saved to a real database on a real volume — this whole app was built and shipped on DeployMill by an AI agent. One square per person per day.</p>
   </section>
-  <div class="count">${n} mark${n === 1 ? "" : "s"} on the wall${persistent ? "" : " · (ephemeral — DB not provisioned)"}</div>
-  <ul class="grid">${empty}${cards}</ul>
+  <div class="bar">
+    <div class="grp"><span class="lab">Color</span><div id="palette"></div></div>
+    <div class="grp"><span class="lab">Symbol</span><div id="symbols"></div></div>
+    <div class="grp"><span class="lab">Name</span><input id="wname" maxlength="24" placeholder="optional" autocomplete="off" /></div>
+  </div>
+  <div id="status"></div>
+  <div class="count">${n} square${n === 1 ? "" : "s"} claimed${persistent ? "" : " · (ephemeral — volume not mounted)"}</div>
+  <div class="gridwrap"><div id="grid">${cells}</div></div>
+  <footer><div class="wrap">This app is real — created, coded, and deployed through DeployMill's tools by an agent. <a href="https://deploymill.com">Ship yours →</a></div></footer>
 </main>
-<footer><div class="wrap">This app is real. It was created, coded, and deployed through DeployMill's tools by an agent. <a href="https://deploymill.com">Ship yours →</a></div></footer>
+<script>window.WALL=${cfg};</script>
+<script>${CLIENT_JS}</script>
 </body>
 </html>`;
 }
 
-app.get("/", (c) => c.html(page("")));
+const app = new Hono();
 
-app.post("/post", async (c) => {
-  const form = await c.req.parseBody();
-  // Honeypot: real users never fill a hidden field. Silently accept + drop.
-  if (form.website) return c.redirect("/");
-  const ip =
-    c.req.header("x-forwarded-for")?.split(",")[0].trim() ||
-    c.req.header("x-real-ip") ||
-    "anon";
-  if (!cooldownOk(ip)) return c.html(page("Easy there — one post every few seconds."));
-  const body = String(form.body ?? "").trim().slice(0, BODY_MAX);
-  if (!body) return c.html(page("Write something first."));
-  const name = (String(form.name ?? "").trim().slice(0, NAME_MAX)) || "anon";
-  insertPost.run(name, body, Date.now());
-  return c.redirect("/");
+app.get("/", (c) => c.html(page(placedToday(clientIp(c)))));
+
+app.get("/state", (c) => {
+  return c.json({ placedToday: placedToday(clientIp(c)), cells: allCells.all() });
+});
+
+app.post("/place", async (c) => {
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, reason: "bad_request" }, 400);
+  }
+  const x = Number(body?.x);
+  const y = Number(body?.y);
+  const color = String(body?.color ?? "");
+  const symbol = String(body?.symbol ?? "");
+  const name = String(body?.name ?? "").trim().slice(0, 24) || null;
+  if (!Number.isInteger(x) || x < 0 || x >= COLS || !Number.isInteger(y) || y < 0 || y >= ROWS) {
+    return c.json({ ok: false, reason: "out_of_range" }, 400);
+  }
+  if (!COLOR_SET.has(color) || !SYMBOL_SET.has(symbol)) {
+    return c.json({ ok: false, reason: "bad_choice" }, 400);
+  }
+  const ip = clientIp(c);
+  if (placedToday(ip)) return c.json({ ok: false, reason: "daily_limit" });
+  try {
+    insertCell.run(x, y, color, symbol, name, ip, Date.now());
+  } catch {
+    // PRIMARY KEY (x,y) collision — the square was already claimed.
+    return c.json({ ok: false, reason: "taken" });
+  }
+  return c.json({ ok: true, cell: { x, y, color, symbol, name } });
 });
 
 // Health endpoint — deploymill probes this after every deploy (200 = healthy).
-// Running SELECT 1 fails the gate if the DB wiring is broken instead of shipping.
 app.get("/healthz", (c) => {
   try {
     db.prepare("SELECT 1;").get();
