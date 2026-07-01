@@ -17,10 +17,11 @@ import { db, persistent } from "./db.js";
 
 const COLS = 40;
 const CELL = 22;
-const BASE_ROWS = 20;
+const BASE_ROWS = 30;
 const GROW_ROWS = 10;
 const MAX_ROWS = 400;
 const FILL_TRIGGER = 0.7;
+const SEED_TARGET = 1423; // pre-seed the grid to this many squares on first boot
 
 const COLORS = ["#FF5C38", "#FFD23F", "#CDFF47", "#00E5D0", "#5B8CFF", "#B57BFF", "#FF5C8A", "#ECEBE5"];
 const SYMBOLS = ["●", "■", "▲", "◆", "★", "✦", "✚", "✕", "♥", "☺", "✿", "◐"];
@@ -110,6 +111,40 @@ function packSince(ts) {
   return { cols: COLS, rows: rowsFor(count), count, now: Date.now(), tiles: flat };
 }
 
+// One-time pre-seed so the grid looks alive on launch. Idempotent: only runs
+// while the grid is below SEED_TARGET, so it fires once and never re-seeds after
+// real placements push it past the target. Seeds carry a past timestamp and a
+// `seed` IP, so they never affect the daily-limit or the live delta feed.
+function seedIfNeeded() {
+  const have = countAll.get().n;
+  if (have >= SEED_TARGET) return;
+  const seedRows = rowsFor(SEED_TARGET);
+  const taken = new Set(fullTiles.all().map((r) => r.x + "," + r.y));
+  const seedStmt = db.prepare(
+    `INSERT OR IGNORE INTO cells (x, y, color, symbol, name, ip, created_at) VALUES (?, ?, ?, ?, 'seed', 'seed', ?);`
+  );
+  const SEED_TS = Date.UTC(2026, 5, 1);
+  let added = 0;
+  let guard = 0;
+  db.exec("BEGIN;");
+  while (have + added < SEED_TARGET && guard < SEED_TARGET * 80) {
+    guard++;
+    const x = Math.floor(Math.random() * COLS);
+    const y = Math.floor(Math.random() * seedRows);
+    const k = x + "," + y;
+    if (taken.has(k)) continue;
+    taken.add(k);
+    const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+    const symbol = SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)];
+    seedStmt.run(x, y, color, symbol, SEED_TS + added);
+    added++;
+  }
+  db.exec("COMMIT;");
+  fullCache = null;
+  console.log(`seeded ${added} cells (target ${SEED_TARGET})`);
+}
+seedIfNeeded();
+
 const CLIENT_JS = `
 (function(){
   var CFG = window.WALL;
@@ -165,8 +200,8 @@ const CLIENT_JS = `
   function rebuildBase(){
     var w = COLS*CELL, h = rows*CELL;
     bctx.clearRect(0,0,w,h);
-    bctx.fillStyle='#131316'; bctx.fillRect(0,0,w,h);
-    bctx.strokeStyle='#1b1b1f'; bctx.lineWidth=1; bctx.beginPath();
+    bctx.fillStyle='#0F0F12'; bctx.fillRect(0,0,w,h);
+    bctx.strokeStyle='#33333d'; bctx.lineWidth=1; bctx.beginPath();
     for(var x=0;x<=COLS;x++){ bctx.moveTo(x*CELL+0.5,0); bctx.lineTo(x*CELL+0.5,h); }
     for(var y=0;y<=rows;y++){ bctx.moveTo(0,y*CELL+0.5); bctx.lineTo(w,y*CELL+0.5); }
     bctx.stroke();
