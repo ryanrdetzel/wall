@@ -8,11 +8,7 @@
     "prod": "wall-detzel.deploymill.app"
   },
   "mounts": [
-    {
-      "volumeName": "wall-data",
-      "mountPath": "/data",
-      "sizeGb": 1
-    }
+    { "volumeName": "wall-data", "mountPath": "/data", "sizeGb": 1 }
   ],
   "rollback": "auto",
   "health": {
@@ -22,8 +18,7 @@
     "timeoutMs": 5000
   },
   "source": {
-    "provider": "github",
-    "connection": "ff6325ab-55c8-4346-a211-c453fe23c5ae"
+    "provider": "github"
   },
   "hibernation": {
     "enabled": false
