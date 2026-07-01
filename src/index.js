@@ -1,18 +1,29 @@
 // The DeployMill Wall — a collaborative color + symbol grid.
 // Each visitor picks a color and a symbol and claims ONE empty square. Squares
-// are immutable once claimed, and each IP may claim one square per UTC day.
+// are immutable once claimed, one per IP per UTC day, gated by Cloudflare
+// Turnstile (a human check). The grid auto-grows when it passes 70% full.
 // Entrypoint (the Dockerfile runs `node src/index.js`). SQLite wiring is in
-// src/db.js; persistence comes from a mounted volume + DATABASE_URL=file:/data/wall.db.
+// src/db.js; persistence is a mounted volume + DATABASE_URL=file:/data/wall.db.
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { db, persistent } from "./db.js";
 
 const COLS = 40;
-const ROWS = 28;
+const BASE_ROWS = 20;
+const GROW_ROWS = 10;
+const MAX_ROWS = 200;
+const FILL_TRIGGER = 0.7; // grow when claimed / capacity crosses this
+
 const COLORS = ["#FF5C38", "#FFD23F", "#CDFF47", "#00E5D0", "#5B8CFF", "#B57BFF", "#FF5C8A", "#ECEBE5"];
 const SYMBOLS = ["●", "■", "▲", "◆", "★", "✦", "✚", "✕", "♥", "☺", "✿", "◐"];
 const COLOR_SET = new Set(COLORS);
 const SYMBOL_SET = new Set(SYMBOLS);
+
+// Turnstile is optional + staged: with no secret set, verification is skipped so
+// the wall keeps working until the keys are wired. The widget renders only when
+// a site key is present.
+const TURNSTILE_SITE_KEY = process.env.TURNSTILE_SITE_KEY || "";
+const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET || "";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS cells (
@@ -28,9 +39,9 @@ db.exec(`
 `);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_cells_ip_time ON cells(ip, created_at);`);
 
-const allCells = db.prepare(`SELECT x, y, color, symbol, name FROM cells;`);
+const allCells = db.prepare(`SELECT x, y, color, symbol FROM cells;`);
 const insertCell = db.prepare(
-  `INSERT INTO cells (x, y, color, symbol, name, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?);`
+  `INSERT INTO cells (x, y, color, symbol, name, ip, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?);`
 );
 const countByIpSince = db.prepare(
   `SELECT COUNT(*) AS n FROM cells WHERE ip = ? AND created_at >= ?;`
@@ -43,7 +54,15 @@ function esc(s) {
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-// Midnight UTC today, in ms — the window for the "one square per IP per day" cap.
+// How many rows the grid currently has: BASE_ROWS, plus a GROW_ROWS chunk each
+// time fill crosses FILL_TRIGGER. Derived purely from the claimed count, so it
+// only ever grows (claims never decrease) and every request agrees on it.
+function rowsFor(claimed) {
+  let rows = BASE_ROWS;
+  while (rows < MAX_ROWS && claimed / (COLS * rows) >= FILL_TRIGGER) rows += GROW_ROWS;
+  return Math.min(rows, MAX_ROWS);
+}
+
 function startOfUtcDay() {
   const d = new Date();
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
@@ -61,6 +80,24 @@ function placedToday(ip) {
   return countByIpSince.get(ip, startOfUtcDay()).n > 0;
 }
 
+// Verify a Turnstile token with Cloudflare. Skipped (returns true) when no
+// secret is configured, so the wall works before the keys are wired.
+async function verifyTurnstile(token, ip) {
+  if (!TURNSTILE_SECRET) return true;
+  if (!token) return false;
+  try {
+    const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ secret: TURNSTILE_SECRET, response: token, remoteip: ip }),
+    });
+    const data = await r.json();
+    return data.success === true;
+  } catch {
+    return false;
+  }
+}
+
 const CLIENT_JS = `
 (function(){
   var CFG = window.WALL;
@@ -68,7 +105,6 @@ const CLIENT_JS = `
   var statusEl = document.getElementById('status');
   var pal = document.getElementById('palette');
   var syms = document.getElementById('symbols');
-  var nameEl = document.getElementById('wname');
   var sel = { color: CFG.colors[0], symbol: CFG.symbols[0] };
   var placed = CFG.placedToday;
 
@@ -94,24 +130,33 @@ const CLIENT_JS = `
   function setStatus(m){ statusEl.textContent=m; }
   setStatus(placed ? "You've left your mark today. Come back tomorrow for another." : 'Pick a color and a symbol, then click an empty square.');
 
-  function fill(cell,c){ cell.classList.add('filled'); cell.style.color=c.color; cell.textContent=c.symbol; if(c.name) cell.title=c.name; }
+  function fill(cell,c){ cell.classList.add('filled'); cell.style.color=c.color; cell.textContent=c.symbol; }
 
   grid.addEventListener('click', function(e){
     var cell = e.target.closest('.cell');
     if(!cell || cell.classList.contains('filled')) return;
     if(placed){ setStatus("You've already left your mark today."); return; }
+    var token='';
+    if(CFG.turnstileOn){
+      token = (window.turnstile && turnstile.getResponse) ? turnstile.getResponse() : '';
+      if(!token){ setStatus('Complete the verification check first, then click a square.'); return; }
+    }
     var x=+cell.dataset.x, y=+cell.dataset.y;
     setStatus('Placing…');
     fetch('/place',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({x:x,y:y,color:sel.color,symbol:sel.symbol,name:(nameEl.value||'').slice(0,24)})})
+      body:JSON.stringify({x:x,y:y,color:sel.color,symbol:sel.symbol,token:token})})
       .then(function(r){return r.json();})
       .then(function(res){
         if(res.ok){ fill(cell,res.cell); placed=true; setStatus('Your mark is up. Come back tomorrow for another.'); }
-        else if(res.reason==='taken'){ setStatus('That square was just taken — pick another.'); refresh(); }
-        else if(res.reason==='daily_limit'){ placed=true; setStatus("You've already left your mark today."); }
-        else { setStatus('Could not place that. Try again.'); }
+        else {
+          if(window.turnstile && turnstile.reset) turnstile.reset();
+          if(res.reason==='taken'){ setStatus('That square was just taken — pick another.'); refresh(); }
+          else if(res.reason==='daily_limit'){ placed=true; setStatus("You've already left your mark today."); }
+          else if(res.reason==='turnstile_failed'){ setStatus('Verification failed — complete the check and try again.'); }
+          else { setStatus('Could not place that. Try again.'); }
+        }
       })
-      .catch(function(){ setStatus('Network hiccup. Try again.'); });
+      .catch(function(){ if(window.turnstile && turnstile.reset) turnstile.reset(); setStatus('Network hiccup. Try again.'); });
   });
 
   function refresh(){
@@ -129,19 +174,28 @@ const CLIENT_JS = `
 function page(isPlaced) {
   const rows = allCells.all();
   const claimed = new Map(rows.map((r) => [r.x + "," + r.y, r]));
-  const { n } = countAll.get();
+  const n = rows.length;
+  const gridRows = rowsFor(n);
+  const cap = COLS * gridRows;
+  const pct = Math.round((n / cap) * 100);
   let cells = "";
-  for (let y = 0; y < ROWS; y++) {
+  for (let y = 0; y < gridRows; y++) {
     for (let x = 0; x < COLS; x++) {
       const c = claimed.get(x + "," + y);
       if (c) {
-        cells += `<div class="cell filled" data-x="${x}" data-y="${y}" style="color:${esc(c.color)}" title="${esc(c.name || "anon")}">${esc(c.symbol)}</div>`;
+        cells += `<div class="cell filled" data-x="${x}" data-y="${y}" style="color:${esc(c.color)}">${esc(c.symbol)}</div>`;
       } else {
         cells += `<div class="cell" data-x="${x}" data-y="${y}"></div>`;
       }
     }
   }
-  const cfg = JSON.stringify({ cols: COLS, rows: ROWS, colors: COLORS, symbols: SYMBOLS, placedToday: isPlaced });
+  const cfg = JSON.stringify({ cols: COLS, rows: gridRows, colors: COLORS, symbols: SYMBOLS, placedToday: isPlaced, turnstileOn: !!TURNSTILE_SITE_KEY });
+  const tsHead = TURNSTILE_SITE_KEY
+    ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></scr` + `ipt>`
+    : "";
+  const tsWidget = TURNSTILE_SITE_KEY
+    ? `<div class="grp"><span class="lab">Verify</span><div class="cf-turnstile" data-sitekey="${esc(TURNSTILE_SITE_KEY)}" data-theme="dark"></div></div>`
+    : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -152,6 +206,7 @@ function page(isPlaced) {
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800;900&family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+${tsHead}
 <style>
   :root{--acc:#FF5C38;--bg:#0B0B0D;--ink:#ECEBE5;--line:#26262C;--mut:#86868F;--card:#131316;}
   *{box-sizing:border-box;}
@@ -176,8 +231,6 @@ function page(isPlaced) {
   .swatch.on{border-color:var(--ink);}
   .symbtn{width:30px;height:30px;background:var(--card);border:1px solid var(--line);cursor:pointer;font-size:15px;line-height:1;display:grid;place-items:center;}
   .symbtn.on{border-color:var(--acc);}
-  #wname{font-family:'IBM Plex Sans',sans-serif;font-size:14px;color:var(--ink);background:var(--card);border:1px solid var(--line);padding:8px 11px;width:150px;}
-  #wname:focus{outline:none;border-color:var(--acc);}
   #status{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:var(--acc);margin:2px 0 18px;min-height:16px;}
   .gridwrap{overflow-x:auto;padding-bottom:8px;margin-bottom:24px;}
   #grid{display:grid;grid-template-columns:repeat(${COLS},22px);gap:2px;width:max-content;}
@@ -203,10 +256,10 @@ function page(isPlaced) {
   <div class="bar">
     <div class="grp"><span class="lab">Color</span><div id="palette"></div></div>
     <div class="grp"><span class="lab">Symbol</span><div id="symbols"></div></div>
-    <div class="grp"><span class="lab">Name</span><input id="wname" maxlength="24" placeholder="optional" autocomplete="off" /></div>
+    ${tsWidget}
   </div>
   <div id="status"></div>
-  <div class="count">${n} square${n === 1 ? "" : "s"} claimed${persistent ? "" : " · (ephemeral — volume not mounted)"}</div>
+  <div class="count">${n} / ${cap} squares claimed · ${pct}% full${persistent ? "" : " · (ephemeral — volume not mounted)"}</div>
   <div class="gridwrap"><div id="grid">${cells}</div></div>
   <footer><div class="wrap">This app is real — created, coded, and deployed through DeployMill's tools by an agent. <a href="https://deploymill.com">Ship yours →</a></div></footer>
 </main>
@@ -235,25 +288,27 @@ app.post("/place", async (c) => {
   const y = Number(body?.y);
   const color = String(body?.color ?? "");
   const symbol = String(body?.symbol ?? "");
-  const name = String(body?.name ?? "").trim().slice(0, 24) || null;
-  if (!Number.isInteger(x) || x < 0 || x >= COLS || !Number.isInteger(y) || y < 0 || y >= ROWS) {
+  const token = String(body?.token ?? "");
+  const gridRows = rowsFor(countAll.get().n);
+  if (!Number.isInteger(x) || x < 0 || x >= COLS || !Number.isInteger(y) || y < 0 || y >= gridRows) {
     return c.json({ ok: false, reason: "out_of_range" }, 400);
   }
   if (!COLOR_SET.has(color) || !SYMBOL_SET.has(symbol)) {
     return c.json({ ok: false, reason: "bad_choice" }, 400);
   }
   const ip = clientIp(c);
+  if (!(await verifyTurnstile(token, ip))) {
+    return c.json({ ok: false, reason: "turnstile_failed" });
+  }
   if (placedToday(ip)) return c.json({ ok: false, reason: "daily_limit" });
   try {
-    insertCell.run(x, y, color, symbol, name, ip, Date.now());
+    insertCell.run(x, y, color, symbol, ip, Date.now());
   } catch {
-    // PRIMARY KEY (x,y) collision — the square was already claimed.
     return c.json({ ok: false, reason: "taken" });
   }
-  return c.json({ ok: true, cell: { x, y, color, symbol, name } });
+  return c.json({ ok: true, cell: { x, y, color, symbol } });
 });
 
-// Health endpoint — deploymill probes this after every deploy (200 = healthy).
 app.get("/healthz", (c) => {
   try {
     db.prepare("SELECT 1;").get();
@@ -265,4 +320,4 @@ app.get("/healthz", (c) => {
 
 const port = Number(process.env.PORT) || 3000;
 serve({ fetch: app.fetch, port });
-console.log(`Wall listening on :${port} (sqlite ${persistent ? "persistent" : "in-memory"})`);
+console.log(`Wall listening on :${port} (sqlite ${persistent ? "persistent" : "in-memory"}, turnstile ${TURNSTILE_SECRET ? "on" : "off"})`);
