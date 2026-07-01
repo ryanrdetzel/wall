@@ -7,8 +7,9 @@
   "domains": {
     "prod": "wall-detzel.deploymill.app"
   },
-  "database": { "provider": "sqlite" },
-  "mounts": [],
+  "mounts": [
+    { "volumeName": "wall-data", "mountPath": "/data", "sizeGb": 1 }
+  ],
   "rollback": "auto",
   "health": {
     "path": "/healthz",
